@@ -52,6 +52,8 @@ class SessionLifecycle(str, Enum):
 class SessionOperationCode(str, Enum):
     SERVER_STOPPING = 'SERVER_STOPPING'
     SESSION_NOT_FOUND = 'SESSION_NOT_FOUND'
+    EXECUTION_SOURCE_REQUIRED = 'EXECUTION_SOURCE_REQUIRED'
+    SESSION_SOURCE_MISMATCH = 'SESSION_SOURCE_MISMATCH'
     SESSION_STATE_CHANGED = 'SESSION_STATE_CHANGED'
     SESSION_STARTING = 'SESSION_STARTING'
     SESSION_STOPPING = 'SESSION_STOPPING'
@@ -89,6 +91,7 @@ class TollCallTimeoutError(Exception):
 @dataclass
 class PtySessionItem:
     session: BlockPtySession
+    execution_owner: str | None = None
     lifecycle: SessionLifecycle = SessionLifecycle.STARTING
     state_version: int = 0
     label: str | None = None
@@ -97,9 +100,9 @@ class PtySessionItem:
     shutdown_stop_pending: bool = False
 
 
-class SessionNotFoundError(Exception):
+class SessionNotFoundError(SessionOperationError):
     def __init__(self, message: str):
-        super().__init__(message)
+        super().__init__(SessionOperationCode.SESSION_NOT_FOUND, message)
 
 
 _LIFECYCLE_OPERATION_ERRORS = {
@@ -169,18 +172,34 @@ class TerminalServer:
             session_item.lifecycle = lifecycle
             session_item.state_version += 1
 
+    @staticmethod
+    def _validate_owner(owner: str | None = None) -> None:
+        if owner is not None and (not isinstance(owner, str) or not owner.strip() or len(owner) > 8192):
+            raise SessionOperationError(
+                SessionOperationCode.EXECUTION_SOURCE_REQUIRED,
+                'A bounded execution source is required.',
+            )
+
+    def _require_owned_session(self, session_id: str, owner: str | None = None) -> PtySessionItem:
+        self._validate_owner(owner)
+        session_item = self._session_items.get(session_id)
+        if session_item is None:
+            raise SessionNotFoundError(f"Session {session_id} not found!")
+        if session_item.execution_owner != owner:
+            raise SessionOperationError(
+                SessionOperationCode.SESSION_SOURCE_MISMATCH,
+                'Session belongs to a different execution source.',
+            )
+        return session_item
+
     def _require_ready_session(
         self,
         session_id: str,
         expected_state_version: int | None = None,
+        *,
+        owner: str | None = None,
     ) -> PtySessionItem:
-        session_item = self._session_items.get(session_id)
-
-        if not session_item:
-            raise SessionOperationError(
-                SessionOperationCode.SESSION_NOT_FOUND,
-                f"Session {session_id} not found!",
-            )
+        session_item = self._require_owned_session(session_id, owner)
 
         if expected_state_version is not None \
             and session_item.state_version != expected_state_version:
@@ -256,7 +275,7 @@ class TerminalServer:
             )
 
 
-    async def create_session(self) -> str:
+    async def create_session(self, *, owner: str | None = None) -> str:
         """
         Creates a new PTY session,
         returning its ID.
@@ -265,6 +284,7 @@ class TerminalServer:
         reused, even after the server restarts.
         """
         async with self._sessions_lock.writer:
+            self._validate_owner(owner)
             if self._is_stopping:
                 raise SessionOperationError(
                     SessionOperationCode.SERVER_STOPPING,
@@ -302,7 +322,7 @@ class TerminalServer:
                 on_session_finished_callback=signal_deletion
             )
 
-            session_item = PtySessionItem(session=session)
+            session_item = PtySessionItem(session=session, execution_owner=owner)
 
             self._session_items[session_id] = session_item
             startup_task = asyncio.create_task(session.start())
@@ -361,11 +381,13 @@ class TerminalServer:
                 f'Session {session_id} failed to initialize.',
             ) from error
     
-    async def list_sessions(self) -> str:
+    async def list_sessions(self, *, owner: str | None = None) -> str:
         async def lock_guarded_job():
+            self._validate_owner(owner)
             if len([
                 item for item in self._session_items.values()
-                if item.lifecycle not in {SessionLifecycle.STOPPING, SessionLifecycle.TERMINATED}
+                if item.execution_owner == owner
+                and item.lifecycle not in {SessionLifecycle.STOPPING, SessionLifecycle.TERMINATED}
             ]) == 0:
                 return "No sessions."
 
@@ -387,7 +409,8 @@ class TerminalServer:
                         ),
                     },
                 } for session_id, session_item in self._session_items.items()
-                if session_item.lifecycle not in {SessionLifecycle.STOPPING, SessionLifecycle.TERMINATED}
+                if session_item.execution_owner == owner
+                and session_item.lifecycle not in {SessionLifecycle.STOPPING, SessionLifecycle.TERMINATED}
             ], sort_keys=False, indent=2)
 
         async with self._sessions_lock.reader:
@@ -397,49 +420,55 @@ class TerminalServer:
                 logger.warning(f'`list_sessions` timeout after {self._config.general_tool_call_timeout_seconds} seconds')
                 raise TollCallTimeoutError(self._config.general_tool_call_timeout_seconds)
     
-    async def update_session_label(self, session_id: str, label: str):
+    async def update_session(
+        self, session_id: str, *, owner: str | None = None,
+        label: str | None, description: str | None,
+        update_label: bool, update_description: bool,
+    ) -> None:
         async def lock_guarded_job():
-            session_item = self._session_items.get(session_id)
+            session_item = self._require_owned_session(session_id, owner)
+            if update_label:
+                session_item.label = label or ""
+            if update_description:
+                session_item.description = description or ""
 
-            if not session_item:
-                raise SessionNotFoundError(f"Session {session_id} not found!")
-            
-            session_item.label = label
-
-        async with self._sessions_lock.reader:
+        async with self._sessions_lock.writer:
             try:
-                return await asyncio.wait_for(lock_guarded_job(), timeout=self._config.general_tool_call_timeout_seconds)
+                await asyncio.wait_for(
+                    lock_guarded_job(), timeout=self._config.general_tool_call_timeout_seconds
+                )
             except asyncio.TimeoutError:
-                logger.warning(f'`update_session_label` timeout after {self._config.general_tool_call_timeout_seconds} seconds')
                 raise TollCallTimeoutError(self._config.general_tool_call_timeout_seconds)
 
-    async def update_session_description(self, session_id: str, description: str):
-        async def lock_guarded_job():
-            session_item = self._session_items.get(session_id)
+    async def update_session_label(self, session_id: str, label: str, *, owner: str | None = None):
+        await self.update_session(
+            session_id, owner=owner, label=label, description=None,
+            update_label=True, update_description=False,
+        )
 
-            if not session_item:
-                raise SessionNotFoundError(f"Session {session_id} not found!")
-            
-            session_item.description = description
+    async def update_session_description(
+        self, session_id: str, description: str, *, owner: str | None = None,
+    ):
+        await self.update_session(
+            session_id, owner=owner, label=None, description=description,
+            update_label=False, update_description=True,
+        )
 
-        async with self._sessions_lock.reader:
-            try:
-                return await asyncio.wait_for(lock_guarded_job(), timeout=self._config.general_tool_call_timeout_seconds)
-            except asyncio.TimeoutError:
-                logger.warning(f'`update_session_description` timed out after {self._config.general_tool_call_timeout_seconds} seconds')
-                raise TollCallTimeoutError(self._config.general_tool_call_timeout_seconds)
-    
     async def submit_command(
         self,
         session_id: str,
         command: str,
         timeout_seconds: float = 330.0,
         expected_state_version: int | None = None,
+        execution_context: str | None = None,
+        *,
+        owner: str | None = None,
     ) -> str:
         async with self._sessions_lock.reader:
             session_item = self._require_ready_session(
                 session_id,
                 expected_state_version,
+                owner=owner,
             )
 
         # The command wait runs outside the registry lock; deleting the
@@ -448,7 +477,12 @@ class TerminalServer:
         tool_call_timeout = timeout_seconds + 1
 
         try:
-            result = await asyncio.wait_for(session_item.session.submit_command(command, timeout_seconds=timeout_seconds), timeout=tool_call_timeout)
+            result = await asyncio.wait_for(
+                session_item.session.submit_command(
+                    command, timeout_seconds=timeout_seconds,
+                    execution_context=execution_context,
+                ), timeout=tool_call_timeout,
+            )
         except asyncio.TimeoutError:
             logger.warning(f'`BlockPtySession.execute_command` timeout after {tool_call_timeout} seconds (command execution timeout was {timeout_seconds} seconds)')
             return f"Tool call itself timeout after {tool_call_timeout} seconds. Command may or may not have been submitted to the terminal session; consider coming back and checking this terminal session later."
@@ -525,13 +559,11 @@ Current command buffer:
             raise
 
     async def snapshot(
-        self, session_id: str, include_all: bool = False, wait_seconds: float = 330.0
+        self, session_id: str, include_all: bool = False, wait_seconds: float = 330.0,
+        *, owner: str | None = None,
     ) -> str:
         async with self._sessions_lock.reader:
-            session_item = self._session_items.get(session_id)
-
-            if not session_item:
-                raise SessionNotFoundError(f"Session {session_id} not found!")
+            session_item = self._require_owned_session(session_id, owner)
 
             if session_item.lifecycle in {
                 SessionLifecycle.STOPPING,
@@ -561,11 +593,14 @@ Current command buffer:
         session_id: str,
         keys: str,
         expected_state_version: int | None = None,
+        *,
+        owner: str | None = None,
     ):
         async with self._sessions_lock.reader:
             session_item = self._require_ready_session(
                 session_id,
                 expected_state_version,
+                owner=owner,
             )
 
         await self._run_session_operation(
@@ -580,11 +615,14 @@ Current command buffer:
         self,
         session_id: str,
         expected_state_version: int | None = None,
+        *,
+        owner: str | None = None,
     ):
         async with self._sessions_lock.reader:
             session_item = self._require_ready_session(
                 session_id,
                 expected_state_version,
+                owner=owner,
             )
 
         await self._run_session_operation(
@@ -595,7 +633,7 @@ Current command buffer:
             timeout=self._config.general_tool_call_timeout_seconds,
         )
     
-    async def delete_session(self, session_id: str):
+    async def delete_session(self, session_id: str, *, owner: str | None = None):
         """Stops a session's terminal and processes, then removes the session.
 
         Stopping never waits for the registry lock or for other operations on
@@ -607,10 +645,7 @@ Current command buffer:
         """
         timeout = self._config.general_tool_call_timeout_seconds
 
-        session_item = self._session_items.get(session_id)
-
-        if not session_item:
-            raise SessionNotFoundError(f"Session {session_id} not found!")
+        session_item = self._require_owned_session(session_id, owner)
 
         if session_item.lifecycle != SessionLifecycle.TERMINATED:
             self._transition_session(session_item, SessionLifecycle.STOPPING)

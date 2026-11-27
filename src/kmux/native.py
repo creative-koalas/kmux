@@ -23,16 +23,16 @@ class NativeTerminalService:
     async def close(self) -> None:
         await self._terminal.stop()
 
-    async def create_session(self) -> dict[str, Any]:
+    async def create_session(self, *, owner: str | None = None) -> dict[str, Any]:
         try:
-            session_id = await self._terminal.create_session()
+            session_id = await self._terminal.create_session(owner=owner)
         except Exception as exc:
             raise _terminal_error(exc) from exc
         return {"session_id": session_id, "lifecycle": "ready", "state_version": 1}
 
-    async def list_sessions(self) -> list[dict[str, Any]]:
+    async def list_sessions(self, *, owner: str | None = None) -> list[dict[str, Any]]:
         try:
-            raw = await self._terminal.list_sessions()
+            raw = await self._terminal.list_sessions(owner=owner)
         except Exception as exc:
             raise _terminal_error(exc) from exc
         if raw.strip() == "No sessions.":
@@ -46,16 +46,17 @@ class NativeTerminalService:
         self,
         session_id: str,
         *,
+        owner: str | None = None,
         label: str | None,
         description: str | None,
         update_label: bool,
         update_description: bool,
     ) -> dict[str, Any]:
         try:
-            if update_label:
-                await self._terminal.update_session_label(session_id, label or "")
-            if update_description:
-                await self._terminal.update_session_description(session_id, description or "")
+            await self._terminal.update_session(
+                session_id, owner=owner, label=label, description=description,
+                update_label=update_label, update_description=update_description,
+            )
         except Exception as exc:
             raise _terminal_error(exc) from exc
         return {
@@ -64,9 +65,9 @@ class NativeTerminalService:
             "description": description if update_description else None,
         }
 
-    async def delete_session(self, session_id: str) -> dict[str, str]:
+    async def delete_session(self, session_id: str, *, owner: str | None = None) -> dict[str, str]:
         try:
-            await self._terminal.delete_session(session_id)
+            await self._terminal.delete_session(session_id, owner=owner)
         except Exception as exc:
             raise _terminal_error(exc) from exc
         return {"session_id": session_id}
@@ -76,18 +77,19 @@ class NativeTerminalService:
         session_id: str,
         command: str,
         *,
+        owner: str | None = None,
         wait_seconds: float = 330,
         expected_state_version: int | None = None,
+        execution_context: str | None = None,
     ) -> dict[str, Any]:
         if not command.strip():
             raise TerminalError("INVALID_COMMAND", "command is required.")
         _validate_wait(wait_seconds)
         try:
             transcript = await self._terminal.submit_command(
-                session_id=session_id,
-                command=command,
-                timeout_seconds=wait_seconds,
-                expected_state_version=expected_state_version,
+                session_id=session_id, owner=owner, command=command,
+                timeout_seconds=wait_seconds, expected_state_version=expected_state_version,
+                execution_context=execution_context,
             )
         except Exception as exc:
             raise _terminal_error(exc) from exc
@@ -99,12 +101,12 @@ class NativeTerminalService:
         }
 
     async def snapshot(
-        self, session_id: str, *, include_all: bool, wait_seconds: float = 330
+        self, session_id: str, *, owner: str | None = None, include_all: bool, wait_seconds: float = 330
     ) -> dict[str, Any]:
         _validate_wait(wait_seconds)
         try:
             transcript = await self._terminal.snapshot(
-                session_id, include_all=include_all, wait_seconds=wait_seconds
+                session_id, owner=owner, include_all=include_all, wait_seconds=wait_seconds
             )
         except Exception as exc:
             raise _terminal_error(exc) from exc
@@ -119,6 +121,7 @@ class NativeTerminalService:
         session_id: str,
         data: str,
         *,
+        owner: str | None = None,
         expected_state_version: int | None = None,
     ) -> dict[str, Any]:
         if not data:
@@ -126,6 +129,7 @@ class NativeTerminalService:
         try:
             await self._terminal.send_keys(
                 session_id=session_id,
+                owner=owner,
                 keys=data,
                 expected_state_version=expected_state_version,
             )
@@ -137,11 +141,13 @@ class NativeTerminalService:
         self,
         session_id: str,
         *,
+        owner: str | None = None,
         expected_state_version: int | None = None,
     ) -> dict[str, Any]:
         try:
             await self._terminal.enter_root_password(
                 session_id=session_id,
+                owner=owner,
                 expected_state_version=expected_state_version,
             )
         except Exception as exc:

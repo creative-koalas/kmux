@@ -24,7 +24,7 @@ class RecordingSubmitSession:
     def __init__(self) -> None:
         self.submit_called = False
 
-    async def submit_command(self, command: str, timeout_seconds: float) -> object:
+    async def submit_command(self, command: str, timeout_seconds: float, *, execution_context: str | None) -> object:
         self.submit_called = True
         return SimpleNamespace(
             result_type="finished",
@@ -89,6 +89,7 @@ class NativeStateVersionForwardingTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result["transcript"], "command result")
         terminal_server.submit_command.assert_awaited_once_with(
+            owner=None, execution_context=None,
             session_id="0",
             command="pwd",
             timeout_seconds=4.0,
@@ -103,6 +104,7 @@ class NativeStateVersionForwardingTests(unittest.IsolatedAsyncioTestCase):
         )
 
         terminal_server.send_keys.assert_awaited_once_with(
+            owner=None,
             session_id="0",
             keys="y\r",
             expected_state_version=8,
@@ -116,6 +118,7 @@ class NativeStateVersionForwardingTests(unittest.IsolatedAsyncioTestCase):
         )
 
         terminal_server.enter_root_password.assert_awaited_once_with(
+            owner=None,
             session_id="0",
             expected_state_version=9,
         )
