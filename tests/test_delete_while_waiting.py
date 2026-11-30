@@ -71,7 +71,7 @@ class DeleteWhileWaitingTests(unittest.IsolatedAsyncioTestCase):
         # the developer's shell configuration.
         zdotdir = self.tmp / "zdotdir"
         zdotdir.mkdir()
-        self._env = patch.dict(os.environ, {"ZDOTDIR": str(zdotdir)})
+        self._env = patch.dict(os.environ, {"ZDOTDIR": str(zdotdir), "TERM": "dumb"})
         self._env.start()
         self.server = TerminalServer()
         self.pids: list[int] = []

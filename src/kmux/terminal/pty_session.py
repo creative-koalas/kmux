@@ -186,6 +186,9 @@ class PtySession:
             if pid == 0:
                 # Child process: exec zsh (interactive)
                 env = os.environ.copy()
+                # The PTY supports ZLE even when its parent has no interactive terminal.
+                if env.get("TERM") in (None, "", "dumb"):
+                    env["TERM"] = "xterm-256color"
                 env["ZDOTDIR"] = str(tmp_zshrc_directory)
                 env["NO_GLOBAL_RCS"] = "1"
                 os.execvpe("zsh", ["zsh", "-i"], env)
