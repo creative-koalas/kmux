@@ -16,9 +16,9 @@ class FakeTerminal:
     async def list_sessions(self, *, owner: str | None) -> str:
         return "- id: '7'\n  metadata:\n    lifecycle: ready\n    stateVersion: 1\n"
 
-    async def submit_command(self, **kwargs: Any) -> str:
+    async def submit_command_result(self, **kwargs: Any) -> tuple[str, str]:
         self.last_wait = kwargs["timeout_seconds"]
-        return f"Command finished: {kwargs['command']}"
+        return "completed", f"Command finished: {kwargs['command']}"
 
     async def snapshot(self, _session_id: str, *, owner: str | None, include_all: bool, wait_seconds: float) -> str:
         self.last_wait = wait_seconds

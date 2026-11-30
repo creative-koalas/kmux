@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from kmux.native import NativeTerminalService
+from kmux.native import NativeTerminalService, TerminalError
 from kmux.terminal_server import (
     PtySessionItem,
     SessionLifecycle,
@@ -30,7 +30,7 @@ class RecordingSubmitSession:
             result_type="finished",
             duration_seconds=0.01,
             command_buffer=command,
-            output="ok",
+            output="still running and incomplete",
         )
 
 
@@ -77,7 +77,7 @@ class StateVersionApiTests(unittest.TestCase):
 class NativeStateVersionForwardingTests(unittest.IsolatedAsyncioTestCase):
     async def test_submit_command_forwards_expected_state_version(self) -> None:
         terminal_server = SimpleNamespace(
-            submit_command=AsyncMock(return_value="command result")
+            submit_command_result=AsyncMock(return_value=("completed", "command result"))
         )
 
         result = await NativeTerminalService(terminal_server).submit_command(
@@ -88,7 +88,7 @@ class NativeStateVersionForwardingTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(result["transcript"], "command result")
-        terminal_server.submit_command.assert_awaited_once_with(
+        terminal_server.submit_command_result.assert_awaited_once_with(
             owner=None, execution_context=None,
             session_id="0",
             command="pwd",
@@ -163,14 +163,26 @@ class StateVersionPreflightTests(unittest.IsolatedAsyncioTestCase):
             state_version=4,
         )
 
-        result = await self.server.submit_command(
+        result = await NativeTerminalService(self.server).submit_command(
             "0",
             "pwd",
             expected_state_version=4,
         )
 
         self.assertTrue(session.submit_called)
-        self.assertIn("Command finished", result)
+        self.assertEqual(result["status"], "completed")
+        self.assertIn("still running and incomplete", result["transcript"])
+
+    async def test_dispatch_timeout_preserves_unknown_outcome(self) -> None:
+        self.server._session_items["0"] = PtySessionItem(
+            session=SimpleNamespace(submit_command=AsyncMock(side_effect=TimeoutError)),
+            lifecycle=SessionLifecycle.READY,
+        )
+        with self.assertRaises(TerminalError) as caught:
+            await NativeTerminalService(self.server).submit_command("0", "pwd", wait_seconds=1)
+        self.assertEqual(caught.exception.code, "EXECUTION_UNKNOWN")
+        self.assertFalse(caught.exception.retryable)
+        self.assertEqual(await self.server.submit_command("0", "pwd", timeout_seconds=1), str(caught.exception))
 
     async def test_send_keys_without_state_version_keeps_existing_behavior(self) -> None:
         session = RecordingKeySession()

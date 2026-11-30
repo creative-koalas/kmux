@@ -86,14 +86,15 @@ class NativeTerminalService:
             raise TerminalError("INVALID_COMMAND", "command is required.")
         _validate_wait(wait_seconds)
         try:
-            transcript = await self._terminal.submit_command(
+            status, transcript = await self._terminal.submit_command_result(
                 session_id=session_id, owner=owner, command=command,
                 timeout_seconds=wait_seconds, expected_state_version=expected_state_version,
                 execution_context=execution_context,
             )
         except Exception as exc:
             raise _terminal_error(exc) from exc
-        status = "running" if "still running" in transcript else "incomplete" if "incomplete" in transcript else "completed"
+        if status == "unknown":
+            raise TerminalError("EXECUTION_UNKNOWN", transcript)
         return {
             "session_id": session_id,
             "status": status,

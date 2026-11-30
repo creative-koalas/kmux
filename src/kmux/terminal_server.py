@@ -4,6 +4,7 @@ import asyncio
 from enum import Enum
 import logging
 import uuid
+from typing import Literal
 from pydantic import BaseModel
 
 from aiorwlock import RWLock
@@ -464,6 +465,22 @@ class TerminalServer:
         *,
         owner: str | None = None,
     ) -> str:
+        _, transcript = await self.submit_command_result(
+            session_id, command, timeout_seconds, expected_state_version, execution_context,
+            owner=owner,
+        )
+        return transcript
+
+    async def submit_command_result(
+        self,
+        session_id: str,
+        command: str,
+        timeout_seconds: float = 330.0,
+        expected_state_version: int | None = None,
+        execution_context: str | None = None,
+        *,
+        owner: str | None = None,
+    ) -> tuple[Literal['completed', 'running', 'incomplete', 'unknown'], str]:
         async with self._sessions_lock.reader:
             session_item = self._require_ready_session(
                 session_id,
@@ -485,7 +502,7 @@ class TerminalServer:
             )
         except asyncio.TimeoutError:
             logger.warning(f'`BlockPtySession.execute_command` timeout after {tool_call_timeout} seconds (command execution timeout was {timeout_seconds} seconds)')
-            return f"Tool call itself timeout after {tool_call_timeout} seconds. Command may or may not have been submitted to the terminal session; consider coming back and checking this terminal session later."
+            return 'unknown', f"Tool call itself timeout after {tool_call_timeout} seconds. Command may or may not have been submitted to the terminal session; consider coming back and checking this terminal session later."
         except Exception as error:
             stopped_error = self._stopped_session_error(session_id, session_item)
             if stopped_error is not None:
@@ -493,7 +510,7 @@ class TerminalServer:
             raise
 
         if result.result_type == 'finished':
-            return f"""Command finished in {result.duration_seconds:.2f} seconds.
+            return 'completed', f"""Command finished in {result.duration_seconds:.2f} seconds.
 
 Executed command buffer:
 <command>
@@ -505,7 +522,7 @@ Command output:
 {result.output}
 </command-output>"""
         elif result.result_type == 'timeout':
-            return f"""Command is still running after {result.timeout_seconds:.2f} seconds;
+            return 'running', f"""Command is still running after {result.timeout_seconds:.2f} seconds;
 this could mean the command is doing blocking operations (e.g., disk reading, downloading)
 or is awaiting input (e.g., password, confirmation).
 
@@ -524,7 +541,7 @@ It is recommended to use `snapshot` on this session later to see command status,
 and use `send_keys` or `enter_root_password` to interact with the command if necessary.
 You cannot execute another command on this session until the current command finishes or get terminated."""
         elif result.result_type == 'command_incomplete':
-            return f"""Current command buffer is incomplete for parsing and execution;
+            return 'incomplete', f"""Current command buffer is incomplete for parsing and execution;
 call `submit_command` again to complete the command and submit for execution.
 
 Current command buffer:
