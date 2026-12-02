@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import shlex
 import shutil
 import signal
 import sys
@@ -70,7 +71,7 @@ class DeleteWhileWaitingTests(unittest.IsolatedAsyncioTestCase):
         # the developer's shell configuration.
         zdotdir = self.tmp / "zdotdir"
         zdotdir.mkdir()
-        self._env = patch.dict(os.environ, {"ZDOTDIR": str(zdotdir)})
+        self._env = patch.dict(os.environ, {"ZDOTDIR": str(zdotdir), "TERM": "dumb"})
         self._env.start()
         self.server = TerminalServer()
         self.pids: list[int] = []
@@ -111,6 +112,19 @@ class DeleteWhileWaitingTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.3)
         self.assertFalse(snapshot.done())
         return snapshot
+
+    async def test_owner_and_per_command_context(self) -> None:
+        session = await self.server.create_session(owner="document")
+        self.assertNotIn(session, await self.server.list_sessions(owner="other"))
+        with self.assertRaises(SessionOperationError) as refused:
+            await self.server.snapshot(session, owner="other")
+        self.assertEqual(refused.exception.code, SessionOperationCode.SESSION_SOURCE_MISMATCH)
+        self.assertEqual(await self.server.list_sessions(), "No sessions.")
+        observed = self.tmp / "context"
+        command = f'print -r -- "$WORKSPACE_EXECUTION_CONTEXT" >> {shlex.quote(str(observed))}'
+        await self.server.submit_command(session, command, owner="document", execution_context="first-proof")
+        await self.server.submit_command(session, command, owner="document")
+        self.assertEqual(observed.read_text().splitlines(), ["first-proof", ""])
 
     async def test_delete_stops_command_a_snapshot_is_waiting_on(self) -> None:
         session_id = await self.server.create_session()

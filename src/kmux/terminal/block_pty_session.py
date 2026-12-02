@@ -4,6 +4,9 @@ from typing import Literal, Callable, Coroutine
 from datetime import datetime, UTC
 import logging
 import time
+import tempfile
+import shlex
+from pathlib import Path
 
 from pydantic import BaseModel
 
@@ -39,6 +42,12 @@ typeset -g KMUX_DCS_END=$'\x1b\\'    # ESC \ (String Terminator)
 typeset -gi KMUX_EXEC_OPEN=0
 
 kmux_preexec() {
+  unset WORKSPACE_EXECUTION_CONTEXT
+  if [[ -s "$KMUX_EXECUTION_CONTEXT_FILE" ]]; then
+    IFS= read -r WORKSPACE_EXECUTION_CONTEXT < "$KMUX_EXECUTION_CONTEXT_FILE"
+    export WORKSPACE_EXECUTION_CONTEXT
+    : > "$KMUX_EXECUTION_CONTEXT_FILE"
+  fi
   if (( ! KMUX_EXEC_OPEN )); then
     print -n -- "${KMUX_DCS_START}kmux;EXECSTART;${KMUX_BLOCK_MARKER_SALT}${KMUX_DCS_END}"
     KMUX_EXEC_OPEN=1
@@ -46,6 +55,7 @@ kmux_preexec() {
 }
 
 kmux_precmd() {
+  unset WORKSPACE_EXECUTION_CONTEXT
   if (( KMUX_EXEC_OPEN )); then
     print -n -- "${KMUX_DCS_START}kmux;EXECEND;${KMUX_BLOCK_MARKER_SALT}${KMUX_DCS_END}"
     KMUX_EXEC_OPEN=0
@@ -188,8 +198,15 @@ class BlockPtySession:
         and the resources are released.
         """
         
+        self._execution_context_dir = tempfile.TemporaryDirectory(prefix="kmux-context-")
+        self._execution_context_file = Path(self._execution_context_dir.name) / "proof"
+        self._execution_context_file.touch(mode=0o600)
         self._pty_session = PtySession(
-            zshrc_patch=ZSH_BLOCK_MARKER_REGISTRATION_COMMANDS,
+            zshrc_patch=(
+                "typeset -gr KMUX_EXECUTION_CONTEXT_FILE="
+                + shlex.quote(str(self._execution_context_file)) + "\n"
+                + ZSH_BLOCK_MARKER_REGISTRATION_COMMANDS
+            ),
             on_new_output_callback=self._on_new_output,
             on_session_closed_callback=self._on_session_finished,
             screen_width=screen_width,
@@ -256,6 +273,7 @@ class BlockPtySession:
         self._session_initialized = True
     
     async def stop(self):
+        self._execution_context_dir.cleanup()
         if self._pty_session.status == PtySessionStatus.NOT_STARTED \
             and not self._pty_session.has_open_resources:
             watch_session_finished_task = getattr(self, '_watch_session_finished_task', None)
@@ -284,7 +302,15 @@ class BlockPtySession:
                 raise InvalidOperationError("This method is available only when a command is running!")
             await self._pty_session.write_bytes(keys.encode())
 
-    async def submit_command(self, command: str, timeout_seconds: float = 330.0) -> CommandSubmissionResult:
+    async def submit_command(
+        self, command: str, timeout_seconds: float = 330.0,
+        *, execution_context: str | None = None,
+    ) -> CommandSubmissionResult:
+        if execution_context is not None and (
+            not isinstance(execution_context, str) or len(execution_context) > 16384
+            or "\n" in execution_context or "\r" in execution_context
+        ):
+            raise ValueError("execution context is invalid")
         async with self._tool_lock:
             session_status = self._get_session_status(self._cumulative_output)
             if session_status not in { _SessionStatus.AWAITING_COMMAND, _SessionStatus.INPUT_COMMAND }:
@@ -294,6 +320,9 @@ class BlockPtySession:
                 )
                 
             if session_status == _SessionStatus.AWAITING_COMMAND:
+                # Consumed by preexec before the submitted command starts. Keep
+                # the first context while a multiline command is incomplete.
+                self._execution_context_file.write_text((execution_context or "") + "\n")
                 assert self._current_command_parts is None, "Potential bug: session state is AWAITING_COMMAND but `current_command_parts` is not None"
                 self._current_command_parts = [command]
             elif session_status == _SessionStatus.INPUT_COMMAND:
