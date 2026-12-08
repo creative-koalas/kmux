@@ -306,6 +306,75 @@ class DeleteWhileWaitingTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(SessionNotFoundError):
             await self.server.snapshot(session_id, wait_seconds=1)
 
+    async def test_real_zsh_salt_isolation_spoof_resistance_and_zdotdir_cleanup(self) -> None:
+        session_id = await self.server.create_session()
+        session_item = self.server._session_items[session_id]
+        zdotdir = session_item.session._pty_session._tmp_zshrc_directory
+        self.assertIsNotNone(zdotdir)
+        self.assertTrue(zdotdir.exists())
+
+        # Child processes must not inherit KMUX_BLOCK_MARKER_SALT in env, and
+        # printing the old hardcoded marker sequence must not terminate the block early.
+        result = await self.server.submit_command(
+            session_id,
+            "python3 -c 'import os; print(\"ENV:\" + repr(os.getenv(\"KMUX_BLOCK_MARKER_SALT\")))'; "
+            r"printf '\033Pkmux;EXECEND;1b3e62c774b44f78898be928a7aa6532\033\\"
+            r"\033Pkmux;EDITSTART;1b3e62c774b44f78898be928a7aa6532\033\\after-spoof\n'",
+            timeout_seconds=5,
+        )
+        self.assertIn("Command finished", result)
+        self.assertIn("ENV:None", result)
+        self.assertIn("after-spoof", result)
+
+        await self.server.delete_session(session_id)
+        self.assertFalse(zdotdir.exists())
+
+    async def test_real_zsh_natural_exit_cleans_up_session_and_temp_dirs(self) -> None:
+        session_id = await self.server.create_session()
+        session_item = self.server._session_items[session_id]
+        zdotdir = session_item.session._pty_session._tmp_zshrc_directory
+        context_dir = Path(session_item.session._execution_context_dir.name)
+        self.assertIsNotNone(zdotdir)
+        self.assertTrue(zdotdir.exists())
+        self.assertTrue(context_dir.exists())
+
+        with self.assertRaises(SessionOperationError) as caught:
+            await self.server.submit_command(session_id, "exit 0", timeout_seconds=5)
+        self.assertEqual(caught.exception.code, SessionOperationCode.SESSION_TERMINATED)
+
+        deadline = time.monotonic() + 3.0
+        while session_id in self.server._session_items and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        self.assertNotIn(session_id, self.server._session_items)
+        self.assertFalse(zdotdir.exists())
+        self.assertFalse(context_dir.exists())
+
+    async def test_real_zsh_enter_root_password_while_submit_waits(self) -> None:
+        pw_server = TerminalServer(root_password="test-root-pw")
+        try:
+            session_id = await pw_server.create_session()
+            submit = asyncio.create_task(
+                pw_server.submit_command(
+                    session_id,
+                    'IFS= read -r pw && printf "GOT:%s\\n" "$pw"',
+                    timeout_seconds=5,
+                )
+            )
+            self.tasks.append(submit)
+            # Wait until zsh enters EXECSTART before delivering root password.
+            session_item = pw_server._session_items[session_id]
+            deadline = time.monotonic() + 3.0
+            while session_item.session._status.value != "executing":
+                self.assertLess(time.monotonic(), deadline)
+                await asyncio.sleep(0.02)
+
+            await asyncio.wait_for(pw_server.enter_root_password(session_id), timeout=1.0)
+            transcript = await asyncio.wait_for(submit, timeout=3.0)
+            self.assertIn("Command finished", transcript)
+            self.assertIn("GOT:test-root-pw", transcript)
+        finally:
+            await asyncio.wait_for(pw_server.stop(), timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()

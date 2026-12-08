@@ -2,24 +2,23 @@
 TODO: Possible resource leaks on unsuccessful startup
 """
 
-from pathlib import Path
-import os
 import asyncio
-import pty
-from typing import Callable
-import fcntl
-import termios
-import struct
 import errno
-import signal
-import psutil
+import fcntl
 import logging
-from enum import Enum
-import uuid
+import os
+import pty
 import shutil
+import signal
+import struct
+import tempfile
+import termios
+from collections.abc import Callable
+from enum import Enum
+from pathlib import Path
 
 import aiofiles
-
+import psutil
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +30,7 @@ _PROCESS_KILL_CONFIRM_SECONDS = 1.0
 """How long stopping a session waits for SIGKILL to take effect."""
 
 _PROCESS_EXIT_POLL_SECONDS = 0.05
+_MAX_READS_PER_CALLBACK = 16
 
 
 class PtySessionStatus(Enum):
@@ -120,6 +120,7 @@ class PtySession:
         # Start time of `_pid`, so stop never mistakes a reused PID for the shell.
         self._pid_create_time: float | None = None
         self._master_fd: int | None = None
+        self._tmp_zshrc_directory: Path | None = None
         self._output_reader_task: asyncio.Task[None] | None = None
         self._close_on_child_exit_task: asyncio.Task[None] | None = None
         self._reap_child_task: asyncio.Task[None] | None = None
@@ -174,9 +175,8 @@ class PtySession:
             raise RuntimeError("PTY session already started!")
 
         # Create a temporary zsh config directory and start zsh process with ZDOTDIR set to it
-        # Spawn zsh process with ZDOTDIR set to the temporary directory
-        tmp_zshrc_directory = Path(f'/tmp/kmux_{uuid.uuid4().hex}').resolve()
-        tmp_zshrc_directory.mkdir(parents=True, exist_ok=False)
+        tmp_zshrc_directory = Path(tempfile.mkdtemp(prefix="kmux_")).resolve()
+        self._tmp_zshrc_directory = tmp_zshrc_directory
 
         try:
             await self._configure_zshrc(tmp_zshrc_directory)
@@ -184,14 +184,18 @@ class PtySession:
             pid, master_fd = pty.fork()
 
             if pid == 0:
-                # Child process: exec zsh (interactive)
-                env = os.environ.copy()
-                # The PTY supports ZLE even when its parent has no interactive terminal.
-                if env.get("TERM") in (None, "", "dumb"):
-                    env["TERM"] = "xterm-256color"
-                env["ZDOTDIR"] = str(tmp_zshrc_directory)
-                env["NO_GLOBAL_RCS"] = "1"
-                os.execvpe("zsh", ["zsh", "-i"], env)
+                try:
+                    # Child process: exec zsh (interactive)
+                    env = os.environ.copy()
+                    # The PTY supports ZLE even when its parent has no interactive terminal.
+                    if env.get("TERM") in (None, "", "dumb"):
+                        env["TERM"] = "xterm-256color"
+                    env["ZDOTDIR"] = str(tmp_zshrc_directory)
+                    env["NO_GLOBAL_RCS"] = "1"
+                    os.execvpe("zsh", ["zsh", "-i"], env)
+                except BaseException:  # noqa: BLE001 — child must never unwind into parent
+                    os._exit(127)
+                os._exit(127)
             else:
                 # Parent process: store handles
                 self._pid = pid
@@ -225,14 +229,17 @@ class PtySession:
             )
 
             self._started = True
-        finally:
-            # Wait for a period of time and then remove the temporary zsh config directory
-            async def wait_and_delete_zshrc_directory():
-                # TODO: This could be brittle; what if it takes more than 10 seconds for the child to start?
-                await asyncio.sleep(10)
-                shutil.rmtree(tmp_zshrc_directory, ignore_errors=True)
-            
-            asyncio.create_task(wait_and_delete_zshrc_directory())
+        except BaseException:
+            if not self.has_open_resources:
+                self._cleanup_zshrc_directory()
+            raise
+
+    def _cleanup_zshrc_directory(self) -> None:
+        """Deterministically removes the temporary ZDOTDIR created for this session."""
+        directory = self._tmp_zshrc_directory
+        if directory is not None:
+            self._tmp_zshrc_directory = None
+            shutil.rmtree(directory, ignore_errors=True)
 
     def _remove_reader_and_writer(self):
         """Removes the reader and writer on the PTY master FD.
@@ -242,8 +249,12 @@ class PtySession:
         if self._master_fd is None:
             return
 
-        asyncio.get_running_loop().remove_reader(self._master_fd)
-        asyncio.get_running_loop().remove_writer(self._master_fd)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        loop.remove_reader(self._master_fd)
+        loop.remove_writer(self._master_fd)
 
     def _on_child_exited(self):
         # Stops the PTY session when the child process exits
@@ -259,11 +270,16 @@ class PtySession:
 
     def _on_readable(self):
         # Called by event loop when PTY master is readable
+        if self._master_fd is None:
+            return
         try:
-            while True:
+            for _ in range(_MAX_READS_PER_CALLBACK):
                 chunk = os.read(self._master_fd, 65536)
                 if not chunk:
-                    break
+                    # EOF: slave closed (child exited, e.g. on BSD/macOS PTYs)
+                    self._remove_reader_and_writer()
+                    self._on_child_exited()
+                    return
 
                 # Guaranteed success since the queue is created with infinite size
                 self._rx_q.put_nowait(chunk)
@@ -273,6 +289,7 @@ class PtySession:
 
             # EIO: slave closed (child exited)
             if e.errno == errno.EIO:
+                self._remove_reader_and_writer()
                 self._on_child_exited()
                 return
             else:
@@ -280,6 +297,8 @@ class PtySession:
 
     def _on_writable_or_new_write_data(self):
         # Called by the event loop when PTY master is writable
+        if self._master_fd is None:
+            return
         while True:
             try:
                 if self._chunk_to_be_written:
@@ -304,10 +323,20 @@ class PtySession:
 
                 # EIO: slave closed (child exited)
                 if e.errno == errno.EIO:
+                    self._remove_reader_and_writer()
                     self._on_child_exited()
                     return
                 else:
                     raise
+
+    def _is_expected_child_pid(self, pid: int) -> bool:
+        """Verifies `pid` still refers to the forked shell when its start time is known."""
+        if self._pid_create_time is None:
+            return True
+        try:
+            return psutil.Process(pid).create_time() == self._pid_create_time
+        except psutil.Error:
+            return False
 
     def _shell_session_id(self) -> int | None:
         """Returns the shell's POSIX session ID, or None when it cannot be trusted.
@@ -429,12 +458,16 @@ class PtySession:
                 if session_id is not None:
                     self._kill_session(session_id)
 
-                # Kill the child process if it's still around.
-                if child_pid is not None and psutil.pid_exists(child_pid):
+                # Kill the child process if it's still around and not a reused PID.
+                if (
+                    child_pid is not None
+                    and psutil.pid_exists(child_pid)
+                    and self._is_expected_child_pid(child_pid)
+                ):
                     try:
                         os.kill(child_pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        # The child can exit after `pid_exists` but before `kill`.
+                    except (ProcessLookupError, PermissionError):
+                        # The child can exit (or its PID be reused) after the check and before `kill`.
                         pass
 
                 # Return only once the session's processes are gone, so a
@@ -450,6 +483,8 @@ class PtySession:
                         )
             finally:
                 self._pid = None
+                self._pid_create_time = None
+                self._cleanup_zshrc_directory()
                 if child_pid is not None:
                     # Reaping may wait for an uninterruptible child; do not
                     # make a terminal stop wait on that.
