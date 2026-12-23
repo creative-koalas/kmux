@@ -286,7 +286,8 @@ class BlockPtySession:
             zshrc_patch=(
                 "typeset -gr KMUX_EXECUTION_CONTEXT_FILE="
                 + shlex.quote(str(self._execution_context_file))
-                + "\n"
+                # Interactive zsh otherwise passes `# comment` to the command as arguments.
+                + "\nsetopt interactivecomments\n"
                 + _zsh_block_marker_registration_commands(self._marker_salt)
             ),
             on_new_output_callback=self._on_new_output,
@@ -391,13 +392,17 @@ class BlockPtySession:
             raise ValueError("Root privilege not enabled on this zsh session!")
         await self._pty_session.write_bytes(self._root_password.encode() + b"\r")
 
-    async def send_keys(self, keys: str):
-        cmd_running = self._status == _SessionStatus.EXECUTING or (
+    def _command_running(self) -> bool:
+        # In ECI sandbox environments, zsh hooks may not inject EXEC markers,
+        # so we fall back to checking if a command was written recently.
+        return self._status == _SessionStatus.EXECUTING or (
             self._current_command_parts is not None
             and self._last_write_time is not None
             and time.monotonic() - self._last_write_time < self._COMMAND_RUNNING_WINDOW_S
         )
-        if not cmd_running:
+
+    async def send_keys(self, keys: str):
+        if not self._command_running():
             raise InvalidOperationError("This method is available only when a command is running!")
         await self._pty_session.write_bytes(keys.encode())
 
@@ -570,13 +575,7 @@ class BlockPtySession:
 
         :return: The currently running command, or None if no command is running.
         """
-        # In ECI sandbox environments, zsh hooks may not inject EXEC markers,
-        # so we fall back to checking if a command was written recently.
-        if (
-            self._current_command_parts
-            and self._last_write_time is not None
-            and time.monotonic() - self._last_write_time < self._COMMAND_RUNNING_WINDOW_S
-        ):
+        if self._current_command_parts and self._command_running():
             return "\n".join(self._current_command_parts)
         return None
 

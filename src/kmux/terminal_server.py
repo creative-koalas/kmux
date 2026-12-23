@@ -537,12 +537,12 @@ Current command output:
 {result.output}
 </command-output>
 
-It is recommended to use `snapshot` on this session later to see command status,
-and use `send_keys` or `enter_root_password` to interact with the command if necessary.
+Read this session's output again later to see how the command is doing,
+and send it input if it is waiting for some.
 You cannot execute another command on this session until the current command finishes or get terminated."""
         elif result.result_type == 'command_incomplete':
             return 'incomplete', f"""Current command buffer is incomplete for parsing and execution;
-call `submit_command` again to complete the command and submit for execution.
+submit the rest of it to complete the command and run it.
 
 Current command buffer:
 
