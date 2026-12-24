@@ -86,6 +86,8 @@ typeset -ga preexec_functions precmd_functions
 (( ${preexec_functions[(Ie)kmux_preexec]} )) || preexec_functions+=(kmux_preexec)
 (( ${precmd_functions[(Ie)kmux_precmd]}   )) || precmd_functions+=(kmux_precmd)
 
+# add-zle-hook-widget refuses to work before the module is loaded.
+zmodload zsh/zle
 autoload -Uz add-zle-hook-widget
 add-zle-hook-widget zle-line-init kmux_line_init
 add-zle-hook-widget zle-line-finish kmux_line_finish
